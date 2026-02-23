@@ -11,6 +11,7 @@ from aiogram.dispatcher.filters.state import State, StatesGroup
 from aiogram.contrib.fsm_storage.memory import MemoryStorage
 from datetime import datetime
 
+# ================== НАСТРОЙКИ ==================
 TELEGRAM_BOT_TOKEN = '8400694323:AAFZEHgFnHdqXNJBLpaejvVDpXPq5lvcD_k'  # замените на свой токен
 CRYPTO_BOT_TOKEN = '537368:AAapQ2xhf4JAGr7Z91Zmk7ajVCJnQV1wzr2'  # токен от @CryptoBot
 ADMIN_IDS = [1351937868]  # замените на свой ID
@@ -27,7 +28,7 @@ USD_TO_RUB = 76.75          # 1 доллар = 76.75 руб
 DALINK_URL = "https://dalink.to/ackerman12345"
 
 # Crypto Bot API
-CRYPTO_API_URL = '8400694323:AAFZEHgFnHdqXNJBLpaejvVDpXPq5lvcD_k'
+CRYPTO_API_URL = '537368:AAapQ2xhf4JAGr7Z91Zmk7ajVCJnQV1wzr2'
 
 # ================== БД ==================
 conn = sqlite3.connect('ackerstar.db', check_same_thread=False)
@@ -147,7 +148,6 @@ class BuyStars(StatesGroup):
     choosing_amount = State()
     entering_custom_amount = State()
     waiting_for_screenshot = State()   # для dalink
-    waiting_for_crypto_payment = State() # для крипто (ожидание оплаты)
 
 # ================== КЛАВИАТУРЫ ==================
 def main_menu_keyboard(user_id):
@@ -177,7 +177,8 @@ def amount_choice_keyboard():
     keyboard.row(InlineKeyboardButton("⬅️ На главную", callback_data="back_to_main"))
     return keyboard
 
-def payment_method_keyboard(stars, rub):
+def payment_method_keyboard(stars):
+    # Используем stars в callback, чтобы передать сумму
     keyboard = InlineKeyboardMarkup(row_width=1)
     keyboard.add(
         InlineKeyboardButton("💎 Dalink (вручную)", callback_data=f"pay_dalink_{stars}"),
@@ -283,16 +284,14 @@ async def process_amount_choice(callback_query: types.CallbackQuery, state: FSMC
         await BuyStars.entering_custom_amount.set()
     else:
         stars = int(data.split('_')[1])
-        rub = stars * STAR_TO_RUB
-        await state.update_data(stars=stars, rub=rub)
         await bot.answer_callback_query(callback_query.id)
+        # Переходим к выбору способа оплаты
         await bot.send_message(
             user_id,
-            f"⭐ {stars} звёзд = {rub:.2f} руб\n\nВыберите способ оплаты:",
-            reply_markup=payment_method_keyboard(stars, rub)
+            f"⭐ {stars} звёзд = {stars * STAR_TO_RUB:.2f} руб\n\nВыберите способ оплаты:",
+            reply_markup=payment_method_keyboard(stars)
         )
-        # Переходим в состояние ожидания выбора метода (дальше определится в pay_dalink/pay_crypto)
-        # Но чтобы не создавать лишних состояний, можно оставить как есть и переключать внутри
+        await state.finish()  # завершаем FSM, дальше работаем без состояния
 
 @dp.message_handler(state=BuyStars.entering_custom_amount)
 async def process_custom_amount(message: types.Message, state: FSMContext):
@@ -300,24 +299,25 @@ async def process_custom_amount(message: types.Message, state: FSMContext):
         stars = int(message.text.strip())
         if stars <= 0:
             raise ValueError
-        rub = stars * STAR_TO_RUB
-        await state.update_data(stars=stars, rub=rub)
         await message.reply(
-            f"⭐ {stars} звёзд = {rub:.2f} руб\n\nВыберите способ оплаты:",
-            reply_markup=payment_method_keyboard(stars, rub)
+            f"⭐ {stars} звёзд = {stars * STAR_TO_RUB:.2f} руб\n\nВыберите способ оплаты:",
+            reply_markup=payment_method_keyboard(stars)
         )
-        # Не меняем состояние, дальше будет вызов pay_*
+        await state.finish()
     except ValueError:
         await message.reply("❌ Пожалуйста, введите положительное целое число.")
 
 # ================== ОПЛАТА DALINK ==================
 @dp.callback_query_handler(lambda c: c.data.startswith('pay_dalink_'))
-async def pay_dalink(callback_query: types.CallbackQuery, state: FSMContext):
+async def pay_dalink(callback_query: types.CallbackQuery):
     user_id = callback_query.from_user.id
+    if is_blocked(user_id):
+        await bot.answer_callback_query(callback_query.id, "⛔ Вы заблокированы.")
+        return
+
     stars = int(callback_query.data.split('_')[2])
     rub = stars * STAR_TO_RUB
 
-    await state.update_data(payment_method='dalink', stars=stars, rub=rub)
     await bot.answer_callback_query(callback_query.id)
     await bot.send_message(
         user_id,
@@ -327,7 +327,10 @@ async def pay_dalink(callback_query: types.CallbackQuery, state: FSMContext):
         f"3. После оплаты отправьте скриншот чека (как изображение) в этот чат.\n\n"
         f"⏳ Ожидайте подтверждения администратором."
     )
+    # Сохраняем сумму в FSM для следующего шага
     await BuyStars.waiting_for_screenshot.set()
+    await state = dp.current_state(user=user_id, chat=user_id)
+    await state.update_data(stars=stars, rub=rub)
 
 @dp.message_handler(content_types=[ContentType.PHOTO], state=BuyStars.waiting_for_screenshot)
 async def handle_dalink_screenshot(message: types.Message, state: FSMContext):
@@ -370,8 +373,12 @@ async def handle_dalink_screenshot(message: types.Message, state: FSMContext):
 
 # ================== ОПЛАТА КРИПТО ==================
 @dp.callback_query_handler(lambda c: c.data.startswith('pay_crypto_'))
-async def pay_crypto(callback_query: types.CallbackQuery, state: FSMContext):
+async def pay_crypto(callback_query: types.CallbackQuery):
     user_id = callback_query.from_user.id
+    if is_blocked(user_id):
+        await bot.answer_callback_query(callback_query.id, "⛔ Вы заблокированы.")
+        return
+
     stars = int(callback_query.data.split('_')[2])
     rub = stars * STAR_TO_RUB
 
