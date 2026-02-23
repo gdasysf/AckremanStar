@@ -329,7 +329,7 @@ async def pay_dalink(callback_query: types.CallbackQuery):
     )
     # Сохраняем сумму в FSM для следующего шага
     await BuyStars.waiting_for_screenshot.set()
-    await state = dp.current_state(user=user_id, chat=user_id)
+    state = dp.current_state(user=user_id, chat=user_id)
     await state.update_data(stars=stars, rub=rub)
 
 @dp.message_handler(content_types=[ContentType.PHOTO], state=BuyStars.waiting_for_screenshot)
